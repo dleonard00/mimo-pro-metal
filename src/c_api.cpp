@@ -120,11 +120,9 @@ int32_t mimo_pro_step_c1(
 
     int32_t sid = slot;
     int32_t nxt = 0;
-    eng.forward_batch_decode(&sid, &r.cur_tok, 1u, &nxt, r.temp > 0.0f);
+    eng.forward_batch_decode(&sid, &r.cur_tok, 1u, &nxt, r.temp > 0.0f, r.temp);
     if (r.temp > 0.0f) {
-        auto dist = mimo::MimoEngine::build_filtered_dist(
-            eng.last_logits(0), mimo::MimoConfig::VOCAB_SIZE, r.temp, r.top_k, r.top_p
-        );
+        auto dist = eng.build_target_dist(0, r.temp, r.top_k, r.top_p);
         nxt = mimo::MimoEngine::sample_dist(dist, r.rng);
     }
     r.cur_tok = nxt;
@@ -175,15 +173,15 @@ int32_t mimo_pro_step_batch(
     }
 
     int32_t argmax_ids[mimo::MimoEngine::MAX_SLOTS] = {};
-    eng.forward_batch_decode(slot_ids, anchors, (uint32_t)B, argmax_ids, any_stoch);
+    float max_t = 0.0f;
+    for (int i = 0; i < B; ++i) if (temps[i] > max_t) max_t = temps[i];
+    eng.forward_batch_decode(slot_ids, anchors, (uint32_t)B, argmax_ids, any_stoch, max_t);
     for (int i = 0; i < B; ++i) {
         int s = slot_ids[i];
         auto& r = h->rt[s];
         int32_t nxt = argmax_ids[i];
         if (r.temp > 0.0f) {
-            auto dist = mimo::MimoEngine::build_filtered_dist(
-                eng.last_logits((uint32_t)i), mimo::MimoConfig::VOCAB_SIZE, r.temp, r.top_k, r.top_p
-            );
+            auto dist = eng.build_target_dist((uint32_t)i, r.temp, r.top_k, r.top_p);
             nxt = mimo::MimoEngine::sample_dist(dist, r.rng);
         }
         r.cur_tok = nxt;

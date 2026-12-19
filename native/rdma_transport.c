@@ -98,6 +98,12 @@ struct RdmaContext {
     void* ctrl_send_buf;
     void* ctrl_recv_buf;
     size_t slot_bytes;
+
+    // Zero-Barrier Ping-Pong Stream state (handles cross-slot out-of-order CQ completions cleanly)
+    int stream_done[2];
+    int stream_rails;
+    int stream_expected;
+    size_t stream_nbytes;
 };
 
 static int load_ibv_api(IbvApi* api) {
@@ -671,6 +677,8 @@ int rdma_rank(const RdmaContext* ctx) { return ctx ? ctx->rank : -1; }
 int rdma_num_rails(const RdmaContext* ctx) { return ctx ? ctx->num_rails : 0; }
 void* rdma_send_buf(RdmaContext* ctx) { return ctx ? ctx->send_buf : NULL; }
 void* rdma_recv_buf(RdmaContext* ctx) { return ctx ? ctx->recv_buf : NULL; }
+void* rdma_send_buf_slot(RdmaContext* ctx, int slot) { return ctx ? ctx->send_slots[slot & 1] : NULL; }
+void* rdma_recv_buf_slot(RdmaContext* ctx, int slot) { return ctx ? ctx->recv_slots[slot & 1] : NULL; }
 size_t rdma_slot_bytes(const RdmaContext* ctx) { return ctx ? ctx->slot_bytes : 0; }
 
 // Drop-free 64-byte rendezvous on dedicated ctrl_qp (always has 4 pre-posted 64B RECVs!).
@@ -1185,6 +1193,203 @@ static inline uint16x4_t f32x4_to_bf16x4_rne(float32x4_t f) {
     uint32x4_t u = vreinterpretq_u32_f32(f);
     u = vaddq_u32(u, vaddq_u32(v_0x7fff, vandq_u32(vshrq_n_u32(u, 16), v_one)));
     return vmovn_u32(vshrq_n_u32(u, 16));
+}
+
+// ============================================================================
+// Zero-Barrier Ping-Pong Streamed RDMA AllReduce (140 layers -> 1 initial barrier!)
+// ============================================================================
+static int stream_post_recv_slot(RdmaContext* ctx, int slot, size_t nbytes, int use_rails, int* out_n_recvs) {
+    slot &= 1;
+    uint8_t* rb = (uint8_t*)ctx->recv_slots[slot];
+    uint64_t stag = ((uint64_t)slot) << 56;
+    int n_recvs = 0;
+    if (nbytes <= WIRE_CHUNK_BYTES * (size_t)use_rails) {
+        size_t pos = 0;
+        for (int i = 0; i < use_rails; i++) {
+            size_t len = (i + 1 == use_rails)
+                ? (nbytes - pos)
+                : (((nbytes - pos) / (size_t)(use_rails - i)) & ~((size_t)63u));
+            if (len == 0 && i + 1 < use_rails) len = (nbytes - pos) / (size_t)(use_rails - i);
+            Rail* r = &ctx->rails[i];
+            if (qp_post_recv(r->qp, rb + pos, (uint32_t)len, r->mr_recv[slot]->lkey, stag | (100ULL + (uint64_t)i)) != 0)
+                return -1;
+            pos += len;
+            n_recvs++;
+        }
+    } else {
+        size_t pos = 0;
+        int rail_idx = 0;
+        while (pos < nbytes) {
+            size_t chunk = nbytes - pos;
+            if (chunk > WIRE_CHUNK_BYTES) chunk = WIRE_CHUNK_BYTES;
+            Rail* r = &ctx->rails[rail_idx];
+            if (qp_post_recv(r->qp, rb + pos, (uint32_t)chunk, r->mr_recv[slot]->lkey, stag | (1000ULL + (uint64_t)n_recvs)) != 0)
+                return -1;
+            pos += chunk;
+            rail_idx = (rail_idx + 1) % use_rails;
+            n_recvs++;
+        }
+    }
+    if (out_n_recvs) *out_n_recvs = n_recvs;
+    return 0;
+}
+
+static int stream_post_send_slot(RdmaContext* ctx, int slot, size_t nbytes, int use_rails) {
+    slot &= 1;
+    uint8_t* sb = (uint8_t*)ctx->send_slots[slot];
+    uint64_t stag = ((uint64_t)slot) << 56;
+    int n_sends = 0;
+    if (nbytes <= WIRE_CHUNK_BYTES * (size_t)use_rails) {
+        size_t pos = 0;
+        for (int i = 0; i < use_rails; i++) {
+            size_t len = (i + 1 == use_rails)
+                ? (nbytes - pos)
+                : (((nbytes - pos) / (size_t)(use_rails - i)) & ~((size_t)63u));
+            if (len == 0 && i + 1 < use_rails) len = (nbytes - pos) / (size_t)(use_rails - i);
+            Rail* r = &ctx->rails[i];
+            if (qp_post_send(r->qp, sb + pos, (uint32_t)len, r->mr_send[slot]->lkey, stag | (200ULL + (uint64_t)i)) != 0)
+                return -1;
+            pos += len;
+            n_sends++;
+        }
+    } else {
+        size_t pos = 0;
+        int rail_idx = 0;
+        while (pos < nbytes) {
+            size_t chunk = nbytes - pos;
+            if (chunk > WIRE_CHUNK_BYTES) chunk = WIRE_CHUNK_BYTES;
+            Rail* r = &ctx->rails[rail_idx];
+            if (qp_post_send(r->qp, sb + pos, (uint32_t)chunk, r->mr_send[slot]->lkey, stag | (2000ULL + (uint64_t)n_sends)) != 0)
+                return -1;
+            pos += chunk;
+            rail_idx = (rail_idx + 1) % use_rails;
+            n_sends++;
+        }
+    }
+    return 0;
+}
+
+static int stream_poll_slot(RdmaContext* ctx, int slot) {
+    slot &= 1;
+    struct ibv_wc wcs[16];
+    while (ctx->stream_done[slot] < ctx->stream_expected) {
+        for (int i = 0; i < ctx->stream_rails; i++) {
+            int n = ibv_poll_cq(ctx->rails[i].cq, 16, wcs);
+            if (n < 0) {
+                fprintf(stderr, "[rdma] stream ibv_poll_cq error on %s: %d\n", ctx->rails[i].name, n);
+                return -1;
+            }
+            for (int k = 0; k < n; k++) {
+                if (wcs[k].status != IBV_WC_SUCCESS) {
+                    fprintf(stderr, "[rdma] stream WC error on %s: status=%d wr_id=0x%llx opcode=%d\n",
+                            ctx->rails[i].name, wcs[k].status,
+                            (unsigned long long)wcs[k].wr_id, wcs[k].opcode);
+                    return -1;
+                }
+                int ws = (int)((wcs[k].wr_id >> 56) & 1ULL);
+                ctx->stream_done[ws]++;
+            }
+        }
+    }
+    ctx->stream_done[slot] -= ctx->stream_expected;
+    return 0;
+}
+
+int rdma_stream_begin(RdmaContext* ctx, size_t nbytes) {
+    if (!ctx || nbytes == 0 || nbytes > ctx->slot_bytes) return -1;
+    const int use_rails = choose_rails(ctx, nbytes);
+    int nr0 = 0, nr1 = 0;
+    if (stream_post_recv_slot(ctx, 0, nbytes, use_rails, &nr0) != 0) return -1;
+    if (stream_post_recv_slot(ctx, 1, nbytes, use_rails, &nr1) != 0) return -1;
+    if (rdma_barrier(ctx) != 0) return -1;
+    ctx->stream_done[0] = 0;
+    ctx->stream_done[1] = 0;
+    ctx->stream_rails = use_rails;
+    ctx->stream_expected = nr0 * 2;
+    ctx->stream_nbytes = nbytes;
+    return 0;
+}
+
+int rdma_stream_repost_recv(RdmaContext* ctx, int slot) {
+    if (!ctx || ctx->stream_nbytes == 0) return -1;
+    return stream_post_recv_slot(ctx, slot & 1, ctx->stream_nbytes, ctx->stream_rails, NULL);
+}
+
+int rdma_stream_allreduce_sum_bf16(RdmaContext* ctx, int slot, uint16_t* out_ptr, size_t count) {
+    if (!ctx || count == 0) return -1;
+    slot &= 1;
+    if (stream_post_send_slot(ctx, slot, ctx->stream_nbytes, ctx->stream_rails) != 0) return -1;
+    if (stream_poll_slot(ctx, slot) != 0) return -1;
+    neon_add_bf16((const uint16_t*)ctx->send_slots[slot], (const uint16_t*)ctx->recv_slots[slot], out_ptr, count);
+    return 0;
+}
+
+int rdma_stream_allreduce_add_rmsnorm_bf16(RdmaContext* ctx, int slot,
+                                           uint16_t* hidden_inout, const uint16_t* norm_w,
+                                           uint16_t* norm_out, size_t B, size_t D, float eps,
+                                           uint32_t out_row_start, uint32_t out_row_count) {
+    if (!ctx || B == 0 || D == 0) return -1;
+    slot &= 1;
+    if (stream_post_send_slot(ctx, slot, ctx->stream_nbytes, ctx->stream_rails) != 0) return -1;
+    if (stream_poll_slot(ctx, slot) != 0) return -1;
+
+    const uint16_t* sa = (const uint16_t*)ctx->send_slots[slot];
+    const uint16_t* rb = (const uint16_t*)ctx->recv_slots[slot];
+
+    for (size_t row = 0; row < B; ++row) {
+        const uint16_t* a = sa + row * D;
+        const uint16_t* b = rb + row * D;
+        uint16_t* h = hidden_inout + row * D;
+        bool need_norm = (row >= out_row_start && row < (size_t)out_row_start + out_row_count);
+
+        float32x4_t ss0 = vdupq_n_f32(0.0f), ss1 = vdupq_n_f32(0.0f);
+        size_t i = 0;
+        for (; i + 8 <= D; i += 8) {
+            uint16x8_t va = vld1q_u16(a + i);
+            uint16x8_t vb = vld1q_u16(b + i);
+            uint16x8_t vh = vld1q_u16(h + i);
+
+            float32x4_t d0 = vaddq_f32(vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(va)), 16)),
+                                       vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(vb)), 16)));
+            float32x4_t d1 = vaddq_f32(vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(va)), 16)),
+                                       vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(vb)), 16)));
+            uint16x4_t db0 = f32x4_to_bf16x4_rne(d0);
+            uint16x4_t db1 = f32x4_to_bf16x4_rne(d1);
+
+            float32x4_t s0 = vaddq_f32(vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(vh)), 16)),
+                                       vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(db0), 16)));
+            float32x4_t s1 = vaddq_f32(vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(vh)), 16)),
+                                       vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(db1), 16)));
+            uint16x4_t hb0 = f32x4_to_bf16x4_rne(s0);
+            uint16x4_t hb1 = f32x4_to_bf16x4_rne(s1);
+            vst1q_u16(h + i, vcombine_u16(hb0, hb1));
+
+            if (need_norm) {
+                float32x4_t hf0 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(hb0), 16));
+                float32x4_t hf1 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(hb1), 16));
+                ss0 = vfmaq_f32(ss0, hf0, hf0);
+                ss1 = vfmaq_f32(ss1, hf1, hf1);
+            }
+        }
+        if (need_norm) {
+            float ss = vaddvq_f32(vaddq_f32(ss0, ss1));
+            float inv = 1.0f / sqrtf(ss / (float)D + eps);
+            float32x4_t vinv = vdupq_n_f32(inv);
+            uint16_t* no = norm_out + (row - out_row_start) * D;
+            for (i = 0; i + 8 <= D; i += 8) {
+                uint16x8_t vh = vld1q_u16(h + i);
+                uint16x8_t vw = vld1q_u16(norm_w + i);
+                float32x4_t hf0 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(vh)), 16));
+                float32x4_t hf1 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(vh)), 16));
+                float32x4_t wf0 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(vw)), 16));
+                float32x4_t wf1 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(vw)), 16));
+                float32x4_t y0 = vmulq_f32(vmulq_f32(hf0, vinv), wf0);
+                float32x4_t y1 = vmulq_f32(vmulq_f32(hf1, vinv), wf1);
+                vst1q_u16(no + i, vcombine_u16(f32x4_to_bf16x4_rne(y0), f32x4_to_bf16x4_rne(y1)));
+            }
+        }
+    }
+    return 0;
 }
 
 int rdma_allreduce_add_rmsnorm_bf16(RdmaContext* ctx, const uint16_t* partial_in,

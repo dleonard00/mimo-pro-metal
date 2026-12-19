@@ -1672,17 +1672,19 @@ inline void apply_neox_rope_pair(thread float& x0, thread float& x1, uint d, flo
 struct QkvPrepParams {
     uint32_t B;
     uint32_t q_heads;   // 64
-    uint32_t kv_heads;  // 4 (Full) or 8 (SWA)
+    uint32_t kv_heads;  // 4
     uint32_t head_dim;  // 192
     uint32_t v_dim;     // 128
-    uint32_t qkv_dim;   // 13568 or 14848
-    uint32_t cache_cap; // max_ctx (Full) or SWA_RING (SWA, power of 2 = 4096)
-    uint32_t is_swa;    // 0 (Full: head-major [slot, kvh, pos, dim]) or 1 (SWA: [slot, cpos, kvh, dim])
-    uint32_t q_head_major; // 1 = write q_out as [q_heads, B, 192] (for Full prefill NAX!), 0 = [B, q_heads, 192]
-    uint32_t slot_stride_k; // cache_cap * kv_heads * head_dim (in elements)
-    uint32_t slot_stride_v; // cache_cap * kv_heads * v_dim (in elements)
-    float rope_base;    // 1e7 (Full) or 1e4 (SWA)
-    float v_scale;      // 0.707
+    uint32_t qkv_dim;   // 13568
+    uint32_t cache_cap; // max_ctx (Full) or SWA_RING (SWA)
+    uint32_t is_swa;    // 0 (Full) or 1 (SWA)
+    uint32_t q_head_major; // 1 = write q_out as [q_heads, B, 192]
+    uint32_t slot_stride_k;
+    uint32_t slot_stride_v;
+    uint32_t tree_row;     // 0xFFFFFFFFu if none; else row b writes KV to tree_kv_pos (RoPE uses pos_ids[b]!)
+    uint32_t tree_kv_pos;
+    float rope_base;
+    float v_scale;
 };
 
 // Splits fused QKV [B, qkv_dim], applies NeoX RoPE on first 64 dims of Q & K,
@@ -1724,7 +1726,8 @@ kernel void mimo_qkv_rope_kv_write(
         uint kvh = h - p.q_heads;
         if (kvh >= p.kv_heads) return;
         uint slot = (uint)slot_ids[b];
-        uint cpos = p.is_swa ? (pos & (p.cache_cap - 1u)) : pos;
+        uint kv_pos = (b == p.tree_row) ? p.tree_kv_pos : pos;
+        uint cpos = p.is_swa ? (kv_pos & (p.cache_cap - 1u)) : kv_pos;
 
         uint k_off = p.q_heads * p.head_dim + kvh * p.head_dim;
         device const bfloat* k_src = row + k_off;
@@ -1754,15 +1757,17 @@ kernel void mimo_qkv_rope_kv_write(
 struct GqaDecodeParams {
     uint32_t B;
     uint32_t q_heads;   // 64
-    uint32_t kv_heads;  // 4 or 8
+    uint32_t kv_heads;  // 4
     uint32_t head_dim;  // 192
     uint32_t v_dim;     // 128
-    uint32_t cache_cap; // max_ctx or 1024
+    uint32_t cache_cap; // max_ctx or SWA_RING
     uint32_t is_swa;    // 0 or 1
     uint32_t window;    // 128 for SWA
     uint32_t has_sink;  // 1 for SWA, 0 for Full
     uint32_t slot_stride_k;
     uint32_t slot_stride_v;
+    uint32_t tree_row;     // 0xFFFFFFFFu if none; else row b reads its own KV at tree_kv_pos instead of qpos
+    uint32_t tree_kv_pos;
     float scale;        // 1 / sqrt(192)
 };
 
@@ -1815,8 +1820,10 @@ kernel void mimo_gqa_decode_sdpa(
     float l = (p.has_sink && sg == 0u) ? 1.0f : 0.0f;
     float4 o = float4(0.0f);
 
+    bool is_tree = (b == p.tree_row);
     for (uint pos = kv_start + sg; pos < kv_end; pos += 8u) {
-        uint cpos = p.is_swa ? (pos & cap_mask) : pos;
+        uint phys_pos = (is_tree && pos == qpos) ? p.tree_kv_pos : pos;
+        uint cpos = p.is_swa ? (phys_pos & cap_mask) : phys_pos;
         device const bfloat* kp = kb + (uint64_t)cpos * k_step;
         float dot_p = q0 * (float)kp[lane * 6u + 0u]
                     + q1 * (float)kp[lane * 6u + 1u]

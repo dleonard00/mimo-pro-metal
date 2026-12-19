@@ -10,6 +10,7 @@ cd "$DIR"
 HOST="${HOST:-${MIMO_PRO_HOST:-0.0.0.0}}"
 PORT="${PORT:-${MIMO_PRO_PORT:-8124}}"
 MAX_CTX="${MAX_CTX:-${MIMO_PRO_MAX_CTX:-32768}}"
+SLOTS="${SLOTS:-${MIMO_PRO_SLOTS:-8}}"
 RDMA_PORT="${RDMA_PORT:-${MIMO_PRO_RDMA_PORT:-52564}}"
 PEER_IP="${RANK0_IP:-${MIMO_PRO_PEER_IP:-192.168.0.1}}"
 DEV0="${RDMA_DEV0:-${MIMO_PRO_DEV0:-rdma_en13}}"
@@ -34,10 +35,16 @@ URL="http://127.0.0.1:${PORT}"
 export MIMO_DFLASH_PRUNER="${MIMO_DFLASH_PRUNER:-bayes}"
 export MIMO_DFLASH_TAU="${MIMO_DFLASH_TAU:-0.65}"
 export MIMO_BATCH_K="${MIMO_BATCH_K:-0}"
-export MIMO_BATCH_MAX_M="${MIMO_BATCH_MAX_M:-24}"
-export MIMO_DFLASH_QUANT="${MIMO_DFLASH_QUANT:-q8}"
+export MIMO_BATCH_MAX_M="${MIMO_BATCH_MAX_M:-32}"
+export MIMO_DFLASH_QUANT="${MIMO_DFLASH_QUANT:-q4}"
 export MIMO_DFLASH_NAX="${MIMO_DFLASH_NAX:-0}"
 export MIMO_CPU_NORM="${MIMO_CPU_NORM:-1}"
+export MIMO_RDMA_STREAM="${MIMO_RDMA_STREAM:-1}"
+export MIMO_SPIN_WAIT_MS="${MIMO_SPIN_WAIT_MS:-5}"
+export MIMO_DFLASH_TREE="${MIMO_DFLASH_TREE:-2}"
+export MIMO_R1_KEEPALIVE="${MIMO_R1_KEEPALIVE:-24}"
+export MIMO_PLD="${MIMO_PLD:-0}"
+USE_PY_SERVER="${MIMO_PRO_USE_PYTHON_SERVER:-0}"
 
 resolve_remote_dir() {
   if [[ "$REMOTE_DIR" == '$HOME/'* ]]; then
@@ -69,13 +76,25 @@ cmd_start() {
   caffeinate -u -t 2 >/dev/null 2>&1 </dev/null &
   ssh -o BatchMode=yes -o ConnectTimeout=5 "$REMOTE_HOST" "caffeinate -u -t 2 >/dev/null 2>&1 </dev/null &" >/dev/null 2>&1 || true
 
-  nohup "$PYTHON_BIN" -u "$DIR/server.py" \
-    --host "$HOST" --port "$PORT" \
-    --model-dir "$MODEL_DIR_R0" \
-    --max-ctx "$MAX_CTX" \
-    --peer-ip "$PEER_IP" --rdma-port "$RDMA_PORT" \
-    --dev0 "$DEV0" --dev1 "$DEV1" --dev2 "$DEV2" --dev3 "$DEV3" \
-    </dev/null >>"$LOG_FILE" 2>&1 &
+  if [[ "$USE_PY_SERVER" == "1" || ! -x "$DIR/build/mimo-pro-http" ]]; then
+    nohup "$PYTHON_BIN" -u "$DIR/server.py" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR_R0" \
+      --max-ctx "$MAX_CTX" \
+      --peer-ip "$PEER_IP" --rdma-port "$RDMA_PORT" \
+      --dev0 "$DEV0" --dev1 "$DEV1" --dev2 "$DEV2" --dev3 "$DEV3" \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+  else
+    nohup "$DIR/build/mimo-pro-http" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR_R0" \
+      --max-ctx "$MAX_CTX" --slots "$SLOTS" \
+      --repo-dir "$DIR" --python "$PYTHON_BIN" \
+      --metallib "$DIR/build/mimo_pro.metallib" \
+      --peer-ip "$PEER_IP" --rdma-port "$RDMA_PORT" \
+      --dev0 "$DEV0" --dev1 "$DEV1" --dev2 "$DEV2" --dev3 "$DEV3" \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+  fi
   local r0_pid=$!
   echo "$r0_pid" >"$PID_FILE"
   nohup /usr/bin/caffeinate -is -w "$r0_pid" >/dev/null 2>&1 </dev/null &
@@ -86,7 +105,7 @@ cmd_start() {
   done
 
   nohup ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 "$REMOTE_HOST" \
-    "MIMO_CPU_NORM='$MIMO_CPU_NORM' /usr/bin/caffeinate -is taskpolicy -t 0 -l 0 '$REMOTE_DIR/build/mimo-pro-test' \
+    "MIMO_CPU_NORM='$MIMO_CPU_NORM' MIMO_RDMA_STREAM='$MIMO_RDMA_STREAM' MIMO_SPIN_WAIT_MS='$MIMO_SPIN_WAIT_MS' /usr/bin/caffeinate -is taskpolicy -t 0 -l 0 '$REMOTE_DIR/build/mimo-pro-test' \
       --rank 1 --world-size 2 --worker \
       --model '$MODEL_DIR_R1' \
       --metallib '$REMOTE_DIR/build/mimo_pro.metallib' \
@@ -130,6 +149,7 @@ cmd_stop() {
     kill -9 "$lp" 2>/dev/null || true
   done
   pkill -9 -f "mimo-pro-metal/server.py" 2>/dev/null || true
+  pkill -9 -f "mimo-pro-metal/build/mimo-pro-http" 2>/dev/null || true
   ssh -o BatchMode=yes -o ConnectTimeout=5 "$REMOTE_HOST" "pkill -9 -f 'mimo-pro-test.*--worker' 2>/dev/null || true" 2>/dev/null || true
 }
 

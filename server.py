@@ -173,7 +173,7 @@ class ActiveReq:
 
 
 class Scheduler:
-    MAX_SLOTS = 4
+    MAX_SLOTS = 8
 
     def __init__(self, engine: MimoMetalLib, model_name: str):
         self.engine = engine
