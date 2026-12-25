@@ -31,3 +31,6 @@ cache/
 *.pth
 *.onnx
 results/*.bin
+mm_sidecar/.venv/
+mm_sidecar/**/__pycache__/
+*.baseline

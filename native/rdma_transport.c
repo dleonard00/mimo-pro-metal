@@ -1130,13 +1130,16 @@ int rdma_broadcast(RdmaContext* ctx, void* buf_ptr, size_t nbytes, int root_rank
     if (nbytes == 0) return 0;
 
     uint8_t* bp = (uint8_t*)buf_ptr;
-    const int use_rails = choose_rails(ctx, nbytes);
-    const size_t wave_cap = WIRE_CHUNK_BYTES * (size_t)use_rails;
+    size_t wave_cap = WIRE_CHUNK_BYTES * (size_t)(ctx->num_rails > 0 ? ctx->num_rails : 1);
+    if (wave_cap > ctx->slot_bytes) wave_cap = ctx->slot_bytes;
     size_t off = 0;
 
     while (off < nbytes) {
         size_t chunk = nbytes - off;
         if (chunk > wave_cap) chunk = wave_cap;
+        // Recompute active rails per wave so small tail waves (< 256 KiB) always use 1 rail
+        // (zero chance of 0-byte WQE, and every per-rail WQE stays <= WIRE_CHUNK_BYTES = 3 MiB < 3.5 MiB TB5 RECV cap!)
+        const int use_rails = choose_rails(ctx, chunk);
         uint8_t* sb = (uint8_t*)ctx->send_slots[0];
         uint8_t* rb = (uint8_t*)ctx->recv_slots[0];
 

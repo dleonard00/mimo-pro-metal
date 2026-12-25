@@ -16,14 +16,24 @@ from transformers import PreTrainedTokenizerFast
 
 TOK_THINK_OPEN = 151667
 LRU_CAP = 256
+MAX_ENTRY_TOKENS = 65536
+MAX_TOTAL_TOKENS = 524288
 
 
 class TurnBoundaryCache:
-    """LRU cache for both full rendered prompts and multi-turn message prefixes."""
+    """Token-budgeted LRU cache for rendered prompts (caps RAM even on 1M-token prompts)."""
 
-    def __init__(self, cap: int = LRU_CAP):
+    def __init__(
+        self,
+        cap: int = LRU_CAP,
+        max_entry_tokens: int = MAX_ENTRY_TOKENS,
+        max_total_tokens: int = MAX_TOTAL_TOKENS,
+    ):
         self.cap = cap
+        self.max_entry_tokens = max_entry_tokens
+        self.max_total_tokens = max_total_tokens
         self._full: OrderedDict[str, list[int]] = OrderedDict()
+        self._total_tokens = 0
 
     def get_or_encode(self, tok: PreTrainedTokenizerFast, rendered: str) -> list[int]:
         key = hashlib.blake2b(rendered.encode("utf-8"), digest_size=16).hexdigest()
@@ -32,9 +42,13 @@ class TurnBoundaryCache:
             self._full.move_to_end(key)
             return hit
         ids = tok.encode(rendered, add_special_tokens=False)
-        self._full[key] = ids
-        if len(self._full) > self.cap:
-            self._full.popitem(last=False)
+        n_tok = len(ids)
+        if n_tok <= self.max_entry_tokens:
+            self._full[key] = ids
+            self._total_tokens += n_tok
+            while len(self._full) > self.cap or self._total_tokens > self.max_total_tokens:
+                _, evicted = self._full.popitem(last=False)
+                self._total_tokens -= len(evicted)
         return ids
 
 
@@ -87,7 +101,7 @@ def main():
                     enable_thinking = bool((body.get("thinking") or {}).get("type") == "enabled")
                 else:
                     enable_thinking = ct_kwargs.pop(
-                        "enable_thinking", body.get("enable_thinking", False)
+                        "enable_thinking", body.get("enable_thinking", True)
                     )
                     if isinstance(body.get("thinking"), dict):
                         t_type = body["thinking"].get("type", "enabled")
@@ -98,21 +112,84 @@ def main():
 
                 tools = body.get("tools")
                 if tools:
-                    ct_kwargs["tools"] = tools
+                    norm_tools = []
+                    for t in tools:
+                        if isinstance(t, dict) and "input_schema" in t and "function" not in t:
+                            norm_tools.append({
+                                "type": "function",
+                                "function": {
+                                    "name": t.get("name", ""),
+                                    "description": t.get("description", ""),
+                                    "parameters": t.get("input_schema") or {},
+                                },
+                            })
+                        else:
+                            norm_tools.append(t)
+                    ct_kwargs["tools"] = norm_tools
 
                 norm_msgs = []
                 for m in messages:
-                    role = m.get("role", "user")
-                    content = m.get("content", "")
+                    nm = dict(m)
+                    nm.setdefault("role", "user")
+                    content = nm.get("content", "")
+                    parsed_tcs = []
+                    tool_results = []
                     if isinstance(content, list):
                         parts = []
+                        thinking_parts = []
                         for p in content:
                             if isinstance(p, str):
                                 parts.append(p)
-                            elif isinstance(p, dict) and p.get("type") == "text":
-                                parts.append(p.get("text", ""))
+                            elif isinstance(p, dict):
+                                ptype = p.get("type")
+                                if ptype == "text":
+                                    parts.append(p.get("text", ""))
+                                elif ptype == "thinking":
+                                    thinking_parts.append(p.get("thinking", ""))
+                                elif ptype == "tool_use":
+                                    parsed_tcs.append({
+                                        "function": {
+                                            "name": p.get("name", ""),
+                                            "arguments": p.get("input") if isinstance(p.get("input"), dict) else {},
+                                        }
+                                    })
+                                elif ptype == "tool_result":
+                                    rc = p.get("content", "")
+                                    if isinstance(rc, list):
+                                        rc = "".join(
+                                            x.get("text", "") if isinstance(x, dict) else str(x)
+                                            for x in rc
+                                        )
+                                    tool_results.append(str(rc))
                         content = "".join(parts)
-                    norm_msgs.append({"role": role, "content": content})
+                        if thinking_parts and not nm.get("reasoning_content"):
+                            nm["reasoning_content"] = "".join(thinking_parts)
+                    elif content is None:
+                        content = ""
+                    nm["content"] = content
+                    if parsed_tcs and not nm.get("tool_calls"):
+                        nm["tool_calls"] = parsed_tcs
+                    if isinstance(nm.get("tool_calls"), list):
+                        fixed_tcs = []
+                        for tc in nm["tool_calls"]:
+                            if isinstance(tc, dict):
+                                fn = dict(tc.get("function") if isinstance(tc.get("function"), dict) else tc)
+                                args = fn.get("arguments", {})
+                                if isinstance(args, str):
+                                    try:
+                                        args = json.loads(args)
+                                    except Exception:
+                                        pass
+                                fn["arguments"] = args
+                                fixed_tcs.append({"function": fn})
+                        nm["tool_calls"] = fixed_tcs
+                    if tool_results:
+                        for tr in tool_results:
+                            norm_msgs.append({"role": "tool", "content": tr})
+                        if content:
+                            norm_msgs.append(nm)
+                    else:
+                        norm_msgs.append(nm)
 
                 rendered = tok.apply_chat_template(
                     norm_msgs,

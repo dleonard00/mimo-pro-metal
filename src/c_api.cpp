@@ -90,7 +90,9 @@ void mimo_pro_slot_save_prefix(void* handle, int32_t slot) {
 
 void mimo_pro_slot_release(void* handle, int32_t slot) {
     if (!handle || slot < 0 || slot >= (int32_t)mimo::MimoEngine::MAX_SLOTS) return;
-    static_cast<MimoHandle*>(handle)->rt[slot].active = false;
+    auto* h = static_cast<MimoHandle*>(handle);
+    h->rt[slot].active = false;
+    h->eng.reset_slot(slot);
 }
 
 int32_t mimo_pro_step_c1(
@@ -105,9 +107,9 @@ int32_t mimo_pro_step_c1(
     if (rem_tokens <= 0) return 0;
 
     uint32_t room = (eng.seq_len(slot) + 1u < eng.max_ctx()) ? (eng.max_ctx() - eng.seq_len(slot) - 1u) : 0u;
-    if (room == 0u) return -3;
+    if (room == 0u || !eng.can_grow_slot(slot, eng.seq_len(slot) + 1u)) return -3;
 
-    if (eng.dflash_enabled() && rem_tokens >= 2 && room >= 10u) {
+    if (eng.dflash_enabled() && rem_tokens >= 2 && room >= 34u && eng.can_grow_slot(slot, eng.seq_len(slot) + 34u)) {
         std::vector<int32_t> em;
         em.reserve(8);
         int32_t bonus = eng.dflash_step_slot(slot, r.cur_tok, r.temp, r.top_k, r.top_p, r.rng, em);

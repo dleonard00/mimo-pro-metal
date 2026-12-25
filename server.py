@@ -70,7 +70,7 @@ class MimoMetalLib:
     def __init__(self, dylib_path: str, model_dir: str, metallib_path: str,
                  peer_ip: str = "192.168.0.1", rdma_port: int = 52564,
                  devs: tuple[str, str, str, str] = ("rdma_en13", "rdma_en4", "rdma_en3", "rdma_en2"),
-                 max_ctx: int = 32768, load_dflash: bool = True):
+                 max_ctx: int = 1048576, load_dflash: bool = True):
         self.lib = ctypes.CDLL(dylib_path)
 
         self.lib.mimo_pro_create.argtypes = [
@@ -596,7 +596,7 @@ def main():
     ap.add_argument("--model-name", default="mimo-v2.6-pro")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8124)
-    ap.add_argument("--max-ctx", type=int, default=32768)
+    ap.add_argument("--max-ctx", type=int, default=1048576)
     ap.add_argument("--peer-ip", default="192.168.0.1")
     ap.add_argument("--rdma-port", type=int, default=52564)
     ap.add_argument("--dev0", default="rdma_en13")

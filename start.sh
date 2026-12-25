@@ -10,7 +10,7 @@ if [[ -f "$DIR/.env" ]]; then set -a; source "$DIR/.env"; set +a; fi
 
 HOST="${HOST:-${MIMO_PRO_HOST:-0.0.0.0}}"
 PORT="${PORT:-${MIMO_PRO_PORT:-8124}}"
-MAX_CTX="${MAX_CTX:-${MIMO_PRO_MAX_CTX:-32768}}"
+MAX_CTX="${MAX_CTX:-${MIMO_PRO_MAX_CTX:-1048576}}"
 SLOTS="${SLOTS:-${MIMO_PRO_SLOTS:-16}}"
 RDMA_PORT="${RDMA_PORT:-${MIMO_PRO_RDMA_PORT:-52564}}"
 PEER_IP="${RANK0_IP:-${MIMO_PRO_PEER_IP:-192.168.0.1}}"
@@ -107,8 +107,13 @@ cmd_start() {
     sleep 0.25
   done
 
+  local kv_pool_env=""
+  if [[ -n "${MIMO_KV_POOL_TOKENS:-}" ]]; then
+    kv_pool_env="MIMO_KV_POOL_TOKENS='${MIMO_KV_POOL_TOKENS}' "
+  fi
+
   nohup ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 "$REMOTE_HOST" \
-    "MIMO_CPU_NORM='$MIMO_CPU_NORM' MIMO_RDMA_STREAM='$MIMO_RDMA_STREAM' MIMO_SPIN_WAIT_MS='$MIMO_SPIN_WAIT_MS' MIMO_MOE_SPLIT_THRESH='$MIMO_MOE_SPLIT_THRESH' MIMO_DB_PREFILL='$MIMO_DB_PREFILL' MIMO_RUNTIME_METAL='$MIMO_RUNTIME_METAL' /usr/bin/caffeinate -is taskpolicy -t 0 -l 0 '$REMOTE_DIR/build/mimo-pro-test' \
+    "${kv_pool_env}MIMO_CPU_NORM='$MIMO_CPU_NORM' MIMO_RDMA_STREAM='$MIMO_RDMA_STREAM' MIMO_SPIN_WAIT_MS='$MIMO_SPIN_WAIT_MS' MIMO_MOE_SPLIT_THRESH='$MIMO_MOE_SPLIT_THRESH' MIMO_DB_PREFILL='$MIMO_DB_PREFILL' MIMO_RUNTIME_METAL='$MIMO_RUNTIME_METAL' /usr/bin/caffeinate -is taskpolicy -t 0 -l 0 '$REMOTE_DIR/build/mimo-pro-test' \
       --rank 1 --world-size 2 --worker \
       --model '$MODEL_DIR_R1' \
       --metallib '$REMOTE_DIR/build/mimo_pro.metallib' \
@@ -165,7 +170,9 @@ Environment Variables:
   PEER_ROOT / MIMO_PRO_REMOTE_DIR       Rank 1 install dir (default: $HOME/mimo-pro-metal)
   MODEL_DIR / MIMO_PRO_MODEL_DIR        MiMo-V2.6-Pro-MOPD dir on Rank 0 (default: $HOME/models/MiMo-V2.6-Pro-MOPD)
   PEER_MODEL_DIR / MIMO_PRO_REMOTE_MODEL_DIR  Model dir on Rank 1 (default: MODEL_DIR)
-  HOST / PORT / MAX_CTX                 HTTP bind host (0.0.0.0), port (8124), context (32768)
+  HOST / PORT / MAX_CTX                 HTTP bind host (0.0.0.0), port (8124), context (1048576)
+  MIMO_KV_POOL_TOKENS                   Elastic Paged-1024 KV pool token budget (default: 1048576)
+  MM_SIDECAR_DIR                        Multimodal sidecar dir (auto-detected on Rank 0; lazy spawn)
   RANK0_IP / RDMA_PORT / RDMA_DEV0..3   TB5 RDMA handshake IP (192.168.0.1), port (52564), HCAs
   MIMO_DFLASH_QUANT                     DFlash draft quantization: q8 (default) or q4
   MIMO_DFLASH_PRUNER / MIMO_DFLASH_TAU  Bayes-Martingale pruner (default: bayes / 0.65)

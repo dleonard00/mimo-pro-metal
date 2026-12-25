@@ -17,29 +17,31 @@ struct GqaPrefillR5Params {
     uint32_t start_pos;
     uint32_t slot;
     uint32_t q_heads;   // 64
-    uint32_t kv_heads;  // 4 (Full) or 8 (SWA)
-    uint32_t cache_cap; // max_ctx (Full) or SWA_RING=4096 (SWA)
+    uint32_t kv_heads;  // 4 (Full) or 4 (SWA)
+    uint32_t cache_cap; // max_ctx (Full) or SWA_RING=8192 (SWA)
     uint32_t is_swa;
     uint32_t window;    // 128
     uint32_t has_sink;
     uint32_t slot_stride_k;
     uint32_t slot_stride_v;
+    uint32_t max_pages_per_slot; // Full paged-1024 KV
     float scale;        // 1 / sqrt(192)
 };
 
-// 1. Full Attention: BQ=32, BK=128, 4 SGs, ONLY 2 barriers per 128 keys + fast::exp2!
+// 1. Full Attention (Paged-1024): BQ=32, BK=128, 4 SGs, ONLY 2 barriers per 128 keys + fast::exp2!
 // Grid = (64, ceil(B / 32)), TG = (128)
 [[max_total_threads_per_threadgroup(128)]]
 kernel void mimo_gqa_prefill_full_bk128_r5(
-    device bfloat* q_hm            [[buffer(0)]], // [64, B, 192]
-    device bfloat* k_cache         [[buffer(1)]], // [MAX_SLOTS, 4, max_ctx, 192]
-    device bfloat* v_cache         [[buffer(2)]], // [MAX_SLOTS, 4, max_ctx, 128]
-    device bfloat* out             [[buffer(3)]], // [B, 64, 128]
-    constant GqaPrefillR5Params& p [[buffer(4)]],
-    uint2 tgid                     [[threadgroup_position_in_grid]],
-    uint tid                       [[thread_index_in_threadgroup]],
-    uint sg                        [[simdgroup_index_in_threadgroup]],
-    uint lane                      [[thread_index_in_simdgroup]]
+    device bfloat* q_hm               [[buffer(0)]], // [64, B, 192]
+    device bfloat* k_cache            [[buffer(1)]], // [NUM_PAGES, 4, 1024, 192]
+    device bfloat* v_cache            [[buffer(2)]], // [NUM_PAGES, 4, 1024, 128]
+    device bfloat* out                [[buffer(3)]], // [B, 64, 128]
+    constant GqaPrefillR5Params& p    [[buffer(4)]],
+    device const uint32_t* page_table [[buffer(5)]], // [MAX_SLOTS, max_pages_per_slot]
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint sg                           [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]]
 ) {
     const uint h = tgid.x;
     const uint qb0 = tgid.y * 32u;
@@ -63,12 +65,10 @@ kernel void mimo_gqa_prefill_full_bk128_r5(
     const uint q_pos_min = p.start_pos + qb0;
     const uint kv_end = q_pos_min + q_cnt;
     device bfloat* q_base = q_hm + (uint64_t)h * p.B * 192u;
-    device bfloat* k_base = k_cache + (uint64_t)p.slot * p.slot_stride_k + (uint64_t)kvh * p.cache_cap * 192u;
-    device bfloat* v_base = v_cache + (uint64_t)p.slot * p.slot_stride_v + (uint64_t)kvh * p.cache_cap * 128u;
+    device const uint32_t* pt = page_table + (uint64_t)p.slot * p.max_pages_per_slot;
 
     auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(q_base, dextents<int32_t, 2>(192, (int32_t)p.B));
-    auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(192, (int32_t)kv_end));
-    auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(128, (int32_t)kv_end));
+    auto tV_dummy = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_cache, dextents<int32_t, 2>(128, 1024));
     auto tP = tensor<threadgroup bfloat, extents<int32_t, 128, 32>, tensor_inline>(&smP[0][0], extents<int32_t, 128, 32>());
 
     constexpr auto descQK = matmul2d_descriptor(32, 128, 192, false, true, false);
@@ -77,13 +77,18 @@ kernel void mimo_gqa_prefill_full_bk128_r5(
     matmul2d<descPV, execution_simdgroups<4>> opPV;
 
     auto mQ = tQ.slice(0, (int32_t)qb0);
-    auto cO = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(0, 0)), float>();
+    auto cO = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV_dummy.slice(0, 0)), float>();
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cO.get_capacity(); ++i) if (cO.is_valid_element(i)) cO[i] = 0.0f;
 
     uint k0 = 0u;
     for (; k0 + 128u <= q_pos_min; k0 += 128u) {
-        auto mK = tK.slice(0, (int32_t)k0);
+        const uint pg_idx = k0 >> 10u;
+        const uint in_pg  = k0 & 1023u;
+        const uint phys_pg = pt[pg_idx];
+        const uint64_t head_base = ((uint64_t)phys_pg * p.kv_heads + kvh) * 1024ull;
+        auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_cache + head_base * 192ull, dextents<int32_t, 2>(192, 1024));
+        auto mK = tK.slice(0, (int32_t)in_pg);
         auto cS = opQK.get_destination_cooperative_tensor<decltype(mQ), decltype(mK), float>();
         opQK.run(mQ, mK, cS);
         #pragma clang loop unroll(full)
@@ -134,13 +139,20 @@ kernel void mimo_gqa_prefill_full_bk128_r5(
                 }
             }
         }
-        auto mV = tV.slice(0, (int32_t)k0);
+        auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_cache + head_base * 128ull, dextents<int32_t, 2>(128, 1024));
+        auto mV = tV.slice(0, (int32_t)in_pg);
         opPV.run(tP, mV, cO);
     }
 
     for (; k0 < kv_end; k0 += 128u) {
         const uint k_cnt = min(128u, kv_end - k0);
-        auto mK = tK.slice(0, (int32_t)k0);
+        const uint pg_idx = k0 >> 10u;
+        const uint in_pg  = k0 & 1023u;
+        const uint phys_pg = pt[pg_idx];
+        const uint pg_rows = min(1024u, kv_end - (pg_idx << 10u));
+        const uint64_t head_base = ((uint64_t)phys_pg * p.kv_heads + kvh) * 1024ull;
+        auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_cache + head_base * 192ull, dextents<int32_t, 2>(192, (int32_t)pg_rows));
+        auto mK = tK.slice(0, (int32_t)in_pg);
         auto cS = opQK.get_destination_cooperative_tensor<decltype(mQ), decltype(mK), float>();
         opQK.run(mQ, mK, cS);
         #pragma clang loop unroll(full)
@@ -189,7 +201,8 @@ kernel void mimo_gqa_prefill_full_bk128_r5(
                 cO[i] *= sm_alpha[(uint)idx[1]];
             }
         }
-        auto mV = tV.slice(0, (int32_t)k0);
+        auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_cache + head_base * 128ull, dextents<int32_t, 2>(128, (int32_t)pg_rows));
+        auto mV = tV.slice(0, (int32_t)in_pg);
         opPV.run(tP, mV, cO);
     }
 
@@ -206,7 +219,7 @@ kernel void mimo_gqa_prefill_full_bk128_r5(
     }
 }
 
-// 2. 2-Barrier fast::exp2 BQ=32 BK=128 Split-KV Full Attention NAX (16K Warm Prefix Tails!)
+// 2. 2-Barrier fast::exp2 BQ=32 BK=128 Split-KV Full Attention NAX (Paged-1024, warm tails!)
 struct GqaSplitKVR5Params {
     uint32_t B;
     uint32_t start_pos;
@@ -217,6 +230,7 @@ struct GqaSplitKVR5Params {
     uint32_t num_splits;
     uint32_t slot_stride_k;
     uint32_t slot_stride_v;
+    uint32_t max_pages_per_slot;
     float scale;
 };
 
@@ -229,6 +243,7 @@ kernel void mimo_gqa_prefill_full_splitkv_bk128_r5(
     device float* part_m                  [[buffer(4)]],
     device float* part_l                  [[buffer(5)]],
     constant GqaSplitKVR5Params& p        [[buffer(6)]],
+    device const uint32_t* page_table     [[buffer(7)]],
     uint3 tgid                            [[threadgroup_position_in_grid]],
     uint tid                              [[thread_index_in_threadgroup]],
     uint sg                               [[simdgroup_index_in_threadgroup]],
@@ -262,12 +277,10 @@ kernel void mimo_gqa_prefill_full_splitkv_bk128_r5(
     const uint k_end   = min((sp + 1u) * blks_per_sp * 128u, kv_end);
 
     device bfloat* q_base = q_hm + (uint64_t)h * p.B * 192u;
-    device bfloat* k_base = k_cache + (uint64_t)p.slot * p.slot_stride_k + (uint64_t)kvh * p.cache_cap * 192u;
-    device bfloat* v_base = v_cache + (uint64_t)p.slot * p.slot_stride_v + (uint64_t)kvh * p.cache_cap * 128u;
+    device const uint32_t* pt = page_table + (uint64_t)p.slot * p.max_pages_per_slot;
 
     auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(q_base, dextents<int32_t, 2>(192, (int32_t)p.B));
-    auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(192, (int32_t)kv_end));
-    auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(128, (int32_t)kv_end));
+    auto tV_dummy = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_cache, dextents<int32_t, 2>(128, 1024));
     auto tP = tensor<threadgroup bfloat, extents<int32_t, 128, 32>, tensor_inline>(&smP[0][0], extents<int32_t, 128, 32>());
 
     constexpr auto descQK = matmul2d_descriptor(32, 128, 192, false, true, false);
@@ -276,14 +289,19 @@ kernel void mimo_gqa_prefill_full_splitkv_bk128_r5(
     matmul2d<descPV, execution_simdgroups<4>> opPV;
 
     auto mQ = tQ.slice(0, (int32_t)qb0);
-    auto cO = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV.slice(0, 0)), float>();
+    auto cO = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV_dummy.slice(0, 0)), float>();
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cO.get_capacity(); ++i) if (cO.is_valid_element(i)) cO[i] = 0.0f;
 
     uint k0 = k_start;
     const uint fast_lim = min(q_pos_min, k_end);
     for (; k0 + 128u <= fast_lim; k0 += 128u) {
-        auto mK = tK.slice(0, (int32_t)k0);
+        const uint pg_idx = k0 >> 10u;
+        const uint in_pg  = k0 & 1023u;
+        const uint phys_pg = pt[pg_idx];
+        const uint64_t head_base = ((uint64_t)phys_pg * p.kv_heads + kvh) * 1024ull;
+        auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_cache + head_base * 192ull, dextents<int32_t, 2>(192, 1024));
+        auto mK = tK.slice(0, (int32_t)in_pg);
         auto cS = opQK.get_destination_cooperative_tensor<decltype(mQ), decltype(mK), float>();
         opQK.run(mQ, mK, cS);
         #pragma clang loop unroll(full)
@@ -324,13 +342,20 @@ kernel void mimo_gqa_prefill_full_splitkv_bk128_r5(
                 }
             }
         }
-        auto mV = tV.slice(0, (int32_t)k0);
+        auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_cache + head_base * 128ull, dextents<int32_t, 2>(128, 1024));
+        auto mV = tV.slice(0, (int32_t)in_pg);
         opPV.run(tP, mV, cO);
     }
 
     for (; k0 < k_end; k0 += 128u) {
         const uint k_cnt = min(128u, k_end - k0);
-        auto mK = tK.slice(0, (int32_t)k0);
+        const uint pg_idx = k0 >> 10u;
+        const uint in_pg  = k0 & 1023u;
+        const uint phys_pg = pt[pg_idx];
+        const uint pg_rows = min(1024u, kv_end - (pg_idx << 10u));
+        const uint64_t head_base = ((uint64_t)phys_pg * p.kv_heads + kvh) * 1024ull;
+        auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_cache + head_base * 192ull, dextents<int32_t, 2>(192, (int32_t)pg_rows));
+        auto mK = tK.slice(0, (int32_t)in_pg);
         auto cS = opQK.get_destination_cooperative_tensor<decltype(mQ), decltype(mK), float>();
         opQK.run(mQ, mK, cS);
         #pragma clang loop unroll(full)
@@ -375,7 +400,8 @@ kernel void mimo_gqa_prefill_full_splitkv_bk128_r5(
                 cO[i] *= sm_alpha[(uint)idx[1]];
             }
         }
-        auto mV = tV.slice(0, (int32_t)k0);
+        auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_cache + head_base * 128ull, dextents<int32_t, 2>(128, (int32_t)pg_rows));
+        auto mV = tV.slice(0, (int32_t)in_pg);
         opPV.run(tP, mV, cO);
     }
 

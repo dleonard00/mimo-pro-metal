@@ -4,7 +4,7 @@ METALLIB := xcrun -sdk $(SDK) metallib
 CXX := xcrun -sdk $(SDK) clang++ -O3 -std=c++20 -arch arm64
 CC := xcrun -sdk $(SDK) clang -O3 -std=c11 -arch arm64
 
-INCLUDES := -I native -I src
+INCLUDES := -I native -I src -I include
 LDFLAGS := -lrdma -lpthread -framework Metal -framework Foundation -framework Accelerate
 
 HAS_METAL := $(shell xcrun --find metal >/dev/null 2>&1 && echo 1 || echo 0)
@@ -48,7 +48,7 @@ build/test_main.o: src/test_main.cpp src/engine.hpp src/weights.hpp src/arena.hp
 build/c_api.o: src/c_api.cpp src/engine.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h native/rdma_transport.h | build
 	$(CXX) -fPIC $(INCLUDES) -c src/c_api.cpp -o $@
 
-build/http_server.o: src/http_server.cpp src/engine.hpp src/bpe_detok.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h native/rdma_transport.h | build
+build/http_server.o: src/http_server.cpp src/engine.hpp src/bpe_detok.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h native/rdma_transport.h include/mm_sidecar_client.hpp | build
 	$(CXX) $(INCLUDES) -c src/http_server.cpp -o $@
 
 build/mimo-pro-test: build/test_main.o build/metal_bridge.o build/rdma_transport.o

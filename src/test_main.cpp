@@ -15,7 +15,7 @@ int main(int argc, char** argv) {
     std::string peer_ip = "192.168.0.1";
     uint16_t rdma_port = 52564;
     std::string dev0 = "rdma_en13", dev1 = "rdma_en4", dev2 = "rdma_en3", dev3 = "rdma_en2";
-    uint32_t max_ctx = 32768;
+    uint32_t max_ctx = 1048576;
     bool use_dflash = true;
     bool worker_only = false;
     bool profile = false;

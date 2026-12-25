@@ -1634,40 +1634,8 @@ kernel void moe_combine_partial_bf16(
 }
 
 // ============================================================================
-// 7. MiMo-V2.6 GQA Attention (Full + SWA-128, head_dim=192, v_dim=128, RoPE=64)
+// 7. MiMo-V2.6 GQA Attention (Full Paged-1024 + SWA-128, HD=192, VD=128, RoPE=64)
 // ============================================================================
-
-constant constexpr float ROPE_INV_FREQ_1E7[32] = {
-    1.00000000e+00f, 6.04296390e-01f, 3.65174127e-01f, 2.20673407e-01f,
-    1.33352143e-01f, 8.05842188e-02f, 4.86967525e-02f, 2.94272718e-02f,
-    1.77827941e-02f, 1.07460783e-02f, 6.49381632e-03f, 3.92418976e-03f,
-    2.37137371e-03f, 1.43301257e-03f, 8.65964323e-04f, 5.23299115e-04f,
-    3.16227766e-04f, 1.91095297e-04f, 1.15478198e-04f, 6.97830585e-05f,
-    4.21696503e-05f, 2.54829675e-05f, 1.53992653e-05f, 9.30572041e-06f,
-    5.62341325e-06f, 3.39820833e-06f, 2.05352503e-06f, 1.24093776e-06f,
-    7.49894209e-07f, 4.53158364e-07f, 2.73841963e-07f, 1.65481710e-07f,
-};
-constant constexpr float ROPE_INV_FREQ_1E4[32] = {
-    1.00000000e+00f, 7.49894209e-01f, 5.62341325e-01f, 4.21696503e-01f,
-    3.16227766e-01f, 2.37137371e-01f, 1.77827941e-01f, 1.33352143e-01f,
-    1.00000000e-01f, 7.49894209e-02f, 5.62341325e-02f, 4.21696503e-02f,
-    3.16227766e-02f, 2.37137371e-02f, 1.77827941e-02f, 1.33352143e-02f,
-    1.00000000e-02f, 7.49894209e-03f, 5.62341325e-03f, 4.21696503e-03f,
-    3.16227766e-03f, 2.37137371e-03f, 1.77827941e-03f, 1.33352143e-03f,
-    1.00000000e-03f, 7.49894209e-04f, 5.62341325e-04f, 4.21696503e-04f,
-    3.16227766e-04f, 2.37137371e-04f, 1.77827941e-04f, 1.33352143e-04f,
-};
-
-inline void apply_neox_rope_pair(thread float& x0, thread float& x1, uint d, float pos, float base) {
-    float inv_freq = (base > 1e5f) ? ROPE_INV_FREQ_1E7[d] : ROPE_INV_FREQ_1E4[d];
-    float theta = pos * inv_freq;
-    float c = metal::precise::cos(theta);
-    float s = metal::precise::sin(theta);
-    float nx0 = x0 * c - x1 * s;
-    float nx1 = x1 * c + x0 * s;
-    x0 = nx0;
-    x1 = nx1;
-}
 
 struct QkvPrepParams {
     uint32_t B;
@@ -1677,27 +1645,29 @@ struct QkvPrepParams {
     uint32_t v_dim;     // 128
     uint32_t qkv_dim;   // 13568
     uint32_t cache_cap; // max_ctx (Full) or SWA_RING (SWA)
-    uint32_t is_swa;    // 0 (Full) or 1 (SWA)
+    uint32_t is_swa;    // 0 (Full, paged-1024) or 1 (SWA, ring)
     uint32_t q_head_major; // 1 = write q_out as [q_heads, B, 192]
     uint32_t slot_stride_k;
     uint32_t slot_stride_v;
     uint32_t tree_row;     // 0xFFFFFFFFu if none; else row b writes KV to tree_kv_pos (RoPE uses pos_ids[b]!)
     uint32_t tree_kv_pos;
+    uint32_t max_pages_per_slot; // Full paged KV: stride in page_table per slot (1024 for 1M ctx)
     float rope_base;
     float v_scale;
 };
 
-// Splits fused QKV [B, qkv_dim], applies NeoX RoPE on first 64 dims of Q & K,
-// scales V by v_scale, writes Q_rot and writes K/V into per-slot KV cache!
+// Splits fused QKV [B, qkv_dim], applies FP64-exact NeoX RoPE on first 64 dims of Q & K,
+// scales V by v_scale, writes Q_rot and writes K/V into per-slot KV cache (Paged-1024 Full / Ring SWA)!
 // Grid = (q_heads + kv_heads, B), TG = (192)
 kernel void mimo_qkv_rope_kv_write(
     device const bfloat* qkv       [[buffer(0)]], // [B, qkv_dim]
     device const int32_t* slot_ids [[buffer(1)]], // [B]
     device const uint32_t* pos_ids [[buffer(2)]], // [B]
     device bfloat* q_out           [[buffer(3)]], // [B, 64, 192] or [64, B, 192]
-    device bfloat* k_cache         [[buffer(4)]], // Full: [MAX_SLOTS, 4, max_ctx, 192]; SWA: [MAX_SLOTS, 4096, 8, 192]
-    device bfloat* v_cache         [[buffer(5)]], // Full: [MAX_SLOTS, 4, max_ctx, 128]; SWA: [MAX_SLOTS, 4096, 8, 128]
+    device bfloat* k_cache         [[buffer(4)]], // Full: [NUM_PAGES, 4, 1024, 192]; SWA: [MAX_SLOTS, 4, 8192, 192]
+    device bfloat* v_cache         [[buffer(5)]], // Full: [NUM_PAGES, 4, 1024, 128]; SWA: [MAX_SLOTS, 4, 8192, 128]
     constant QkvPrepParams& p      [[buffer(6)]],
+    device const uint32_t* page_table [[buffer(7)]], // [MAX_SLOTS, max_pages_per_slot] (Full only)
     uint2 tgid                     [[threadgroup_position_in_grid]],
     uint tid                       [[thread_index_in_threadgroup]]
 ) {
@@ -1707,7 +1677,6 @@ kernel void mimo_qkv_rope_kv_write(
 
     device const bfloat* row = qkv + (uint64_t)b * p.qkv_dim;
     uint pos = pos_ids[b];
-    float fpos = (float)pos;
 
     if (h < p.q_heads) {
         device const bfloat* q_src = row + h * p.head_dim;
@@ -1716,7 +1685,7 @@ kernel void mimo_qkv_rope_kv_write(
         if (tid < 32u) {
             float x0 = (float)q_src[tid];
             float x1 = (float)q_src[tid + 32u];
-            apply_neox_rope_pair(x0, x1, tid, fpos, p.rope_base);
+            apply_neox_rope_pair_u32(x0, x1, tid, pos, p.rope_base);
             q_dst[tid] = (bfloat)x0;
             q_dst[tid + 32u] = (bfloat)x1;
         } else if (tid >= 64u) {
@@ -1727,17 +1696,29 @@ kernel void mimo_qkv_rope_kv_write(
         if (kvh >= p.kv_heads) return;
         uint slot = (uint)slot_ids[b];
         uint kv_pos = (b == p.tree_row) ? p.tree_kv_pos : pos;
-        uint cpos = p.is_swa ? (kv_pos & (p.cache_cap - 1u)) : kv_pos;
 
         uint k_off = p.q_heads * p.head_dim + kvh * p.head_dim;
         device const bfloat* k_src = row + k_off;
-        // Head-major for BOTH Full and SWA: [slot, kvh, cpos, dim]
-        uint64_t k_idx = (uint64_t)kvh * p.cache_cap + cpos;
-        device bfloat* k_dst = k_cache + (uint64_t)slot * p.slot_stride_k + k_idx * p.head_dim;
+        device bfloat* k_dst;
+        device bfloat* v_dst;
+        if (p.is_swa != 0u) {
+            uint cpos = kv_pos & (p.cache_cap - 1u);
+            uint64_t kv_idx = (uint64_t)kvh * p.cache_cap + cpos;
+            k_dst = k_cache + (uint64_t)slot * p.slot_stride_k + kv_idx * p.head_dim;
+            v_dst = v_cache + (uint64_t)slot * p.slot_stride_v + kv_idx * p.v_dim;
+        } else {
+            uint pg_idx = kv_pos >> 10u;
+            uint in_pg  = kv_pos & 1023u;
+            uint phys_pg = page_table[(uint64_t)slot * p.max_pages_per_slot + pg_idx];
+            uint64_t pg_idx_el = ((uint64_t)phys_pg * p.kv_heads + kvh) * 1024ull + in_pg;
+            k_dst = k_cache + pg_idx_el * p.head_dim;
+            v_dst = v_cache + pg_idx_el * p.v_dim;
+        }
+
         if (tid < 32u) {
             float x0 = (float)k_src[tid];
             float x1 = (float)k_src[tid + 32u];
-            apply_neox_rope_pair(x0, x1, tid, fpos, p.rope_base);
+            apply_neox_rope_pair_u32(x0, x1, tid, pos, p.rope_base);
             k_dst[tid] = (bfloat)x0;
             k_dst[tid + 32u] = (bfloat)x1;
         } else if (tid >= 64u) {
@@ -1746,8 +1727,6 @@ kernel void mimo_qkv_rope_kv_write(
 
         if (tid < p.v_dim) {
             uint v_off = p.q_heads * p.head_dim + p.kv_heads * p.head_dim + kvh * p.v_dim;
-            uint64_t v_idx = (uint64_t)kvh * p.cache_cap + cpos;
-            device bfloat* v_dst = v_cache + (uint64_t)slot * p.slot_stride_v + v_idx * p.v_dim;
             v_dst[tid] = (bfloat)((float)row[v_off + tid] * p.v_scale);
         }
     }
@@ -1760,31 +1739,33 @@ struct GqaDecodeParams {
     uint32_t head_dim;  // 192
     uint32_t v_dim;     // 128
     uint32_t cache_cap; // max_ctx or SWA_RING
-    uint32_t is_swa;    // 0 or 1
+    uint32_t is_swa;    // 0 (Full paged-1024) or 1 (SWA ring)
     uint32_t window;    // 128 for SWA
     uint32_t has_sink;  // 1 for SWA, 0 for Full
     uint32_t slot_stride_k;
     uint32_t slot_stride_v;
     uint32_t tree_row;     // 0xFFFFFFFFu if none; else row b reads its own KV at tree_kv_pos instead of qpos
     uint32_t tree_kv_pos;
+    uint32_t max_pages_per_slot; // Full paged KV
     float scale;        // 1 / sqrt(192)
 };
 
-// High-occupancy GQA Decode / Verify SDPA (handles B=1..8, Full & SWA-128, with exact sink bias!)
+// High-occupancy GQA Decode / Verify SDPA (handles B=1..64, Full Paged-1024 & SWA-128, exact sink bias!)
 // 8 simdgroups (256 threads) split the KV positions; each lane holds 6 Q/K dims (192) & 4 V dims (128).
 // Grid = (q_heads, B), TG = (256)
 kernel void mimo_gqa_decode_sdpa(
-    device const bfloat* q_in      [[buffer(0)]], // [B, 64, 192]
-    device const bfloat* k_cache   [[buffer(1)]],
-    device const bfloat* v_cache   [[buffer(2)]],
-    device const float* sink_bias  [[buffer(3)]], // [64] (valid iff has_sink)
-    device const int32_t* slot_ids [[buffer(4)]], // [B]
-    device const uint32_t* pos_ids [[buffer(5)]], // [B] (causal: attend 0..pos_ids[b] inclusive!)
-    device bfloat* out             [[buffer(6)]], // [B, 64, 128]
-    constant GqaDecodeParams& p    [[buffer(7)]],
-    uint2 tgid                     [[threadgroup_position_in_grid]],
-    uint sg                        [[simdgroup_index_in_threadgroup]],
-    uint lane                      [[thread_index_in_simdgroup]]
+    device const bfloat* q_in         [[buffer(0)]], // [B, 64, 192]
+    device const bfloat* k_cache      [[buffer(1)]],
+    device const bfloat* v_cache      [[buffer(2)]],
+    device const float* sink_bias     [[buffer(3)]], // [64] (valid iff has_sink)
+    device const int32_t* slot_ids    [[buffer(4)]], // [B]
+    device const uint32_t* pos_ids    [[buffer(5)]], // [B] (causal: attend 0..pos_ids[b] inclusive!)
+    device bfloat* out                [[buffer(6)]], // [B, 64, 128]
+    constant GqaDecodeParams& p       [[buffer(7)]],
+    device const uint32_t* page_table [[buffer(8)]], // [MAX_SLOTS, max_pages_per_slot] (Full only)
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint sg                           [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]]
 ) {
     uint h = tgid.x;
     uint b = tgid.y;
@@ -1807,38 +1788,72 @@ kernel void mimo_gqa_decode_sdpa(
     float q4 = (float)q_ptr[lane * 6u + 4u] * sc2;
     float q5 = (float)q_ptr[lane * 6u + 5u] * sc2;
 
-    // Head-major layout for BOTH Full and SWA: [slot, kvh, cpos, dim]
-    device const bfloat* kb = k_cache + (uint64_t)slot * p.slot_stride_k + (uint64_t)kvh * p.cache_cap * 192u;
-    device const bfloat* vb = v_cache + (uint64_t)slot * p.slot_stride_v + (uint64_t)kvh * p.cache_cap * 128u;
-    uint64_t k_step = 192ull;
-    uint64_t v_step = 128ull;
-    uint cap_mask = p.cache_cap - 1u;
-
     float m = (p.has_sink && sg == 0u) ? (sink_bias[h] * LOG2E) : -INFINITY;
     float l = (p.has_sink && sg == 0u) ? 1.0f : 0.0f;
     float4 o = float4(0.0f);
 
     bool is_tree = (b == p.tree_row);
-    for (uint pos = kv_start + sg; pos < kv_end; pos += 8u) {
-        uint phys_pos = (is_tree && pos == qpos) ? p.tree_kv_pos : pos;
-        uint cpos = p.is_swa ? (phys_pos & cap_mask) : phys_pos;
-        device const bfloat* kp = kb + (uint64_t)cpos * k_step;
-        float dot_p = q0 * (float)kp[lane * 6u + 0u]
-                    + q1 * (float)kp[lane * 6u + 1u]
-                    + q2 * (float)kp[lane * 6u + 2u]
-                    + q3 * (float)kp[lane * 6u + 3u]
-                    + q4 * (float)kp[lane * 6u + 4u]
-                    + q5 * (float)kp[lane * 6u + 5u];
-        float score = simd_sum(dot_p);
+    if (p.is_swa != 0u) {
+        // SWA head-major ring layout: [slot, kvh, SWA_RING, dim] (100% untouched fast path!)
+        device const bfloat* kb = k_cache + (uint64_t)slot * p.slot_stride_k + (uint64_t)kvh * p.cache_cap * 192u;
+        device const bfloat* vb = v_cache + (uint64_t)slot * p.slot_stride_v + (uint64_t)kvh * p.cache_cap * 128u;
+        uint cap_mask = p.cache_cap - 1u;
+        for (uint pos = kv_start + sg; pos < kv_end; pos += 8u) {
+            uint phys_pos = (is_tree && pos == qpos) ? p.tree_kv_pos : pos;
+            uint cpos = phys_pos & cap_mask;
+            device const bfloat* kp = kb + (uint64_t)cpos * 192ull;
+            float dot_p = q0 * (float)kp[lane * 6u + 0u]
+                        + q1 * (float)kp[lane * 6u + 1u]
+                        + q2 * (float)kp[lane * 6u + 2u]
+                        + q3 * (float)kp[lane * 6u + 3u]
+                        + q4 * (float)kp[lane * 6u + 4u]
+                        + q5 * (float)kp[lane * 6u + 5u];
+            float score = simd_sum(dot_p);
 
-        float m_new = max(m, score);
-        float alpha = (m == -INFINITY) ? 0.0f : exp2(m - m_new);
-        float beta = exp2(score - m_new);
-        l = l * alpha + beta;
-        m = m_new;
+            float m_new = max(m, score);
+            float alpha = (m == -INFINITY) ? 0.0f : exp2(m - m_new);
+            float beta = exp2(score - m_new);
+            l = l * alpha + beta;
+            m = m_new;
 
-        device const bfloat4* vp = (device const bfloat4*)(vb + (uint64_t)cpos * v_step);
-        o = o * alpha + float4(vp[lane]) * beta;
+            device const bfloat4* vp = (device const bfloat4*)(vb + (uint64_t)cpos * 128ull);
+            o = o * alpha + float4(vp[lane]) * beta;
+        }
+    } else {
+        // Full paged-1024 layout: [phys_pg, kvh, 1024, dim] — caches page base across 1024 tokens!
+        device const uint32_t* pt = page_table + (uint64_t)slot * p.max_pages_per_slot;
+        uint cached_pg_idx = 0xFFFFFFFFu;
+        device const bfloat* cur_kb = nullptr;
+        device const bfloat* cur_vb = nullptr;
+        for (uint pos = kv_start + sg; pos < kv_end; pos += 8u) {
+            uint phys_pos = (is_tree && pos == qpos) ? p.tree_kv_pos : pos;
+            uint pg_idx = phys_pos >> 10u;
+            if (pg_idx != cached_pg_idx) {
+                cached_pg_idx = pg_idx;
+                uint phys_pg = pt[pg_idx];
+                uint64_t head_base = ((uint64_t)phys_pg * p.kv_heads + kvh) * 1024ull;
+                cur_kb = k_cache + head_base * 192ull;
+                cur_vb = v_cache + head_base * 128ull;
+            }
+            uint in_pg = phys_pos & 1023u;
+            device const bfloat* kp = cur_kb + (uint64_t)in_pg * 192ull;
+            float dot_p = q0 * (float)kp[lane * 6u + 0u]
+                        + q1 * (float)kp[lane * 6u + 1u]
+                        + q2 * (float)kp[lane * 6u + 2u]
+                        + q3 * (float)kp[lane * 6u + 3u]
+                        + q4 * (float)kp[lane * 6u + 4u]
+                        + q5 * (float)kp[lane * 6u + 5u];
+            float score = simd_sum(dot_p);
+
+            float m_new = max(m, score);
+            float alpha = (m == -INFINITY) ? 0.0f : exp2(m - m_new);
+            float beta = exp2(score - m_new);
+            l = l * alpha + beta;
+            m = m_new;
+
+            device const bfloat4* vp = (device const bfloat4*)(cur_vb + (uint64_t)in_pg * 128ull);
+            o = o * alpha + float4(vp[lane]) * beta;
+        }
     }
 
     // Merge 8 simdgroups in threadgroup memory
@@ -1946,7 +1961,7 @@ kernel void dflash_qk_norm_rope(
     device bfloat* dst = out + ((uint64_t)dst_row * p.n_heads + h) * 128u;
     if (tid < 32u) {
         float x0 = tmp[tid], x1 = tmp[tid + 32u];
-        apply_neox_rope_pair(x0, x1, tid, (float)pos, p.rope_base);
+        apply_neox_rope_pair_u32(x0, x1, tid, pos, p.rope_base);
         dst[tid] = (bfloat)x0;
         dst[tid + 32u] = (bfloat)x1;
     } else if (tid >= 64u) {
@@ -2018,7 +2033,7 @@ kernel void dflash_qk_norm_rope_batch(
     device bfloat* dst = out + ((uint64_t)b * p.n_heads + h) * 128u;
     if (tid < 32u) {
         float x0 = tmp[tid], x1 = tmp[tid + 32u];
-        apply_neox_rope_pair(x0, x1, tid, (float)pos, p.rope_base);
+        apply_neox_rope_pair_u32(x0, x1, tid, pos, p.rope_base);
         dst[tid] = (bfloat)x0;
         dst[tid + 32u] = (bfloat)x1;
     } else if (tid >= 64u) {
